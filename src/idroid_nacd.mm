@@ -1047,14 +1047,20 @@ class NacDaemon {
   }
 
   bool ensure_image_cached() {
-    pthread_mutex_lock(&mu_);
+    // Fetch under image_mu_ only: sign()/health() must not block
+    // behind a ~55MB download (minutes on mobile data).
+    pthread_mutex_lock(&image_mu_);
     Bytes buf;
     bool ok = load_or_fetch_image_locked(buf);
-    pthread_mutex_unlock(&mu_);
+    pthread_mutex_unlock(&image_mu_);
     return ok;
   }
 
   bool sign(const uint8_t* data, size_t len, Bytes& sig_out, std::string* err_out) {
+    if (!ensure_image_cached()) {
+      if (err_out) *err_out = "AppleAccount_26A434 unavailable (fetch failed, will retry)";
+      return false;
+    }
     pthread_mutex_lock(&mu_);
     bool ok = sign_locked(data, len, sig_out, err_out);
     if (!ok && engine_) {
@@ -1067,15 +1073,19 @@ class NacDaemon {
   }
 
   NSDictionary* health() {
-    pthread_mutex_lock(&mu_);
     bool cached = (access(image_cache_path().c_str(), R_OK) == 0);
-    bool eng = (engine_ != nullptr);
-    bool sess = (nac_ctx_ != 0 && (monotonic_ms() - nac_established_ms_) < kSessionTtlMs);
-    uint64_t hs = handshakes_;
-    uint64_t sc = signed_count_;
-    pthread_mutex_unlock(&mu_);
+    bool busy = (pthread_mutex_trylock(&mu_) != 0);
+    bool eng = false, sess = false;
+    uint64_t hs = 0, sc = 0;
+    if (!busy) {
+      eng = (engine_ != nullptr);
+      sess = (nac_ctx_ != 0 && (monotonic_ms() - nac_established_ms_) < kSessionTtlMs);
+      hs = handshakes_; sc = signed_count_;
+      pthread_mutex_unlock(&mu_);
+    }
     return @{
       @"ok": @YES,
+      @"busy": @(busy),
       @"version": @IDROID_PKG_VERSION,
       @"signer": @"idroid-nacd (Unicorn ARM64 + AppleAccount 26A434)",
       @"appleaccount_cached": @(cached),
@@ -1278,6 +1288,7 @@ class NacDaemon {
 
   std::string state_dir_;
   pthread_mutex_t mu_ = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_t image_mu_ = PTHREAD_MUTEX_INITIALIZER;
   std::unique_ptr<Arm64NacEngine> engine_;
   uint64_t nac_ctx_ = 0;
   int64_t nac_established_ms_ = 0;
@@ -1324,7 +1335,7 @@ void write_json(int fd, int code, const char* reason, NSDictionary* obj) {
 void* handle_client(void* arg) {
   int fd = static_cast<int>(reinterpret_cast<intptr_t>(arg));
   @autoreleasepool {
-    struct timeval tv{30, 0};
+    struct timeval tv{200, 0};  // cold sign >30s on mobile data; client waits 180s
     setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -1488,9 +1499,17 @@ int main(int argc, char** argv) {
     pthread_t pf_th;
     if (pthread_create(&pf_th, nullptr, [](void*) -> void* {
           @autoreleasepool {
-            sleep(6);
-            if (!g_stop.load() && g_daemon) {
-              (void)g_daemon->ensure_image_cached();
+            // Guest network may not be ready at boot+6s (mobile data
+            // especially): retry with backoff until cached.
+            const int delays[] = {6, 15, 30, 60, 120, 120, 120};
+            for (int d : delays) {
+              sleep(d);
+              if (g_stop.load() || !g_daemon) return nullptr;
+              if (g_daemon->ensure_image_cached()) {
+                logf("FETCH  prefetch complete");
+                return nullptr;
+              }
+              logf("FETCH  prefetch failed, retrying");
             }
           }
           return nullptr;
