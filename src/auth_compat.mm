@@ -18,6 +18,8 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <ifaddrs.h>
+#include <net/if.h>
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <netinet/in.h>
@@ -164,13 +166,14 @@ typedef id (*objc_init1_fn_t)(__attribute__((ns_consumed)) id, SEL, id) __attrib
 
 bool local_http_port(uint16_t port, const char* method, const char* path,
                      const char* content_type, const void* body, size_t body_len,
-                     int* status_out, std::vector<uint8_t>& resp_out) {
+                     int* status_out, std::vector<uint8_t>& resp_out,
+                     int timeout_sec = 20) {
   if (status_out) *status_out = 0;
   resp_out.clear();
 
   int fd = socket(AF_INET, SOCK_STREAM, 0);
   if (fd < 0) return false;
-  struct timeval tv{20, 0};
+  struct timeval tv{timeout_sec, 0};
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
   setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
@@ -536,6 +539,36 @@ void baa_fill_from_hdrs(id baa, NSDictionary* hdrs) {
 
 static BOOL (*orig_ak_device_strong_id)(id, SEL) = nullptr;
 static BOOL hook_ak_device_strong_id(id, SEL) { return NO; }
+
+// Mobile-data-only hosts: guest en0 carries cellular (functional type
+// cellular, expensive) while Wi-Fi is off/idle. NECP already reports
+// SATISFIED, but AuthKit/CDP reachability can still read unreachable
+// and wait forever at "Signing in...". If en0 has a live IPv4 route,
+// the network is reachable regardless of transport.
+static BOOL en0_has_ipv4() {
+  struct ifaddrs* ifs = nullptr;
+  if (getifaddrs(&ifs) != 0 || !ifs) return NO;
+  BOOL found = NO;
+  for (struct ifaddrs* i = ifs; i; i = i->ifa_next) {
+    if (!i->ifa_addr || i->ifa_addr->sa_family != AF_INET) continue;
+    if (!i->ifa_name || strcmp(i->ifa_name, "en0") != 0) continue;
+    if (!(i->ifa_flags & IFF_UP)) continue;
+    uint32_t a = reinterpret_cast<struct sockaddr_in*>(i->ifa_addr)->sin_addr.s_addr;
+    if (a != 0 && a != htonl(INADDR_LOOPBACK)) { found = YES; break; }
+  }
+  freeifaddrs(ifs);
+  return found;
+}
+static BOOL (*orig_ak_net_reachable)(id, SEL) = nullptr;
+static BOOL hook_ak_net_reachable(id self, SEL _cmd) {
+  if (orig_ak_net_reachable && orig_ak_net_reachable(self, _cmd)) return YES;
+  return en0_has_ipv4();
+}
+static BOOL (*orig_cp_net_reachable)(id, SEL) = nullptr;
+static BOOL hook_cp_net_reachable(id self, SEL _cmd) {
+  if (orig_cp_net_reachable && orig_cp_net_reachable(self, _cmd)) return YES;
+  return en0_has_ipv4();
+}
 
 static void (*orig_ak_should_exclude_baa)(id, SEL, id, id, void (^)(BOOL, NSError*)) = nullptr;
 static void hook_ak_should_exclude_baa(id, SEL, id, id, void (^completion)(BOOL, NSError*)) {
@@ -1507,14 +1540,24 @@ static NSData* fetch_nac_relay_sig(NSData* data) {
   if (now < g_nac_dead_until_ms.load(std::memory_order_acquire)) return nil;
   const void* ptr = (data && data.length > 0) ? data.bytes : "";
   size_t len = (data && data.length > 0) ? static_cast<size_t>(data.length) : 0;
-  int st = 0;
-  std::vector<uint8_t> resp;
-  if (local_http_port(kNacRelayPort, "POST", "/absinthe-sign",
-                      "application/octet-stream", ptr, len, &st, resp) &&
-      st == 200 && !resp.empty() && resp.size() <= 16384) {
-    return [NSData dataWithBytes:resp.data() length:resp.size()];
+  // Cold NAC sign downloads ~55MB: ~30s on fast Wi-Fi, minutes on
+  // mobile data. 20s timeout silently dropped X-MMe-Nas-Qualify ->
+  // Apple 400/3005 -> endless "Signing in...". Wait 180s, retry.
+  for (int attempt = 0; attempt < 3; attempt++) {
+    if (attempt > 0) sleep(attempt == 1 ? 2 : 5);
+    int st = 0;
+    std::vector<uint8_t> resp;
+    int64_t t0 = monotonic_ms();
+    bool ok = local_http_port(kNacRelayPort, "POST", "/absinthe-sign",
+                              "application/octet-stream", ptr, len, &st, resp, 180);
+    logf("NAC relay attempt=%d ok=%d http=%d resp=%lu ms=%lld", attempt, ok ? 1 : 0, st,
+         static_cast<unsigned long>(resp.size()),
+         static_cast<long long>(monotonic_ms() - t0));
+    if (ok && st == 200 && !resp.empty() && resp.size() <= 16384) {
+      return [NSData dataWithBytes:resp.data() length:resp.size()];
+    }
   }
-  g_nac_dead_until_ms.store(now + 5000LL, std::memory_order_release);
+  g_nac_dead_until_ms.store(monotonic_ms() + 5000LL, std::memory_order_release);
   return nil;
 }
 
@@ -1536,7 +1579,8 @@ static void hook_aa_absinthe_hdrs(id, SEL, id data, id flowID, void (^completion
       } else {
         logf("AAURLSessionContext skip Absinthe data=%lu flow=%d",
              static_cast<unsigned long>(bodyCopy.length), hasFlow);
-        cb(nil, nil);
+        cb(nil, [NSError errorWithDomain:@"dev.idroid.nac" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"NAC sign failed (see auth-compat.log)"}]);
       }
     }
   });
@@ -1569,7 +1613,8 @@ static void hook_ak_absinthe_sig_req_comp(id, SEL, NSURLRequest* req, void (^com
         cb([sig base64EncodedStringWithOptions:0], nil);
       } else {
         logf("AKAbsintheSigner skip async path=%s", pathCopy.UTF8String ?: "none");
-        cb(nil, nil);
+        cb(nil, [NSError errorWithDomain:@"dev.idroid.nac" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"NAC sign failed (see auth-compat.log)"}]);
       }
     }
   });
@@ -1590,7 +1635,8 @@ static void hook_aa_absinthe_signer_sig(id, SEL, NSData* data, void (^completion
       } else {
         logf("AAAbsintheSigner skip local sig data=%lu",
              static_cast<unsigned long>(bodyCopy.length));
-        cb(nil, nil);
+        cb(nil, [NSError errorWithDomain:@"dev.idroid.nac" code:1
+            userInfo:@{NSLocalizedDescriptionKey: @"NAC sign failed (see auth-compat.log)"}]);
       }
     }
   });
@@ -4562,6 +4608,8 @@ void install_all_hooks() {
   if (g_is_auth_proc || g_is_store_proc) {
     if (g_wants_baa_hooks) {
       added += hook_method("AKDevice", "isStrongDeviceIdentitySupported", false, (IMP)hook_ak_device_strong_id, (IMP*)&orig_ak_device_strong_id);
+      added += hook_method("AKNetworkObserver", "isNetworkReachable", false, (IMP)hook_ak_net_reachable, (IMP*)&orig_ak_net_reachable);
+      added += hook_method("CPNetworkObserver", "isNetworkReachable", false, (IMP)hook_cp_net_reachable, (IMP*)&orig_cp_net_reachable);
       added += hook_method("AKStrongDeviceIdentitySigner", "_shouldExcludeBAAForProcessName:requestHostName:completion:", false, (IMP)hook_ak_should_exclude_baa, (IMP*)&orig_ak_should_exclude_baa);
       added += hook_method("AKNativeAnisetteService", "_isProcessExemptedFromVMBAA", false, (IMP)hook_nat_vm_baa_exempt, (IMP*)&orig_nat_vm_baa_exempt);
       added += hook_method("AKBAAAttestationData", "updateFromAnisetteData:", false, (IMP)hook_baa_update_from_anisette, (IMP*)&orig_baa_update_from_anisette);
