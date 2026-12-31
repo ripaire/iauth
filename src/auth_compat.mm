@@ -1639,6 +1639,12 @@ static void hook_ak_srl_sign_common(id self, SEL _cmd, NSMutableURLRequest* req)
 
 static void (*orig_rui_load_req)(id, SEL, NSMutableURLRequest*) = nullptr;
 static void hook_rui_load_req(id self, SEL _cmd, NSMutableURLRequest* req) {
+  if (req.URL.path && [req.URL.path containsString:@"genericTermsUI"]) {
+    logf("AATermsReq method=%s host=%s path=%s bodyBytes=%lu",
+         req.HTTPMethod.UTF8String ?: "?", req.URL.host.UTF8String ?: "?",
+         req.URL.path.UTF8String ?: "/",
+         (unsigned long)req.HTTPBody.length);
+  }
   align_webview_request(req);
   if (orig_rui_load_req) orig_rui_load_req(self, _cmd, req);
 }
@@ -2037,7 +2043,15 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
                                          withTemplate:@"[digits]"];
         return s;
       };
-      logf("AADialog http=%ld errorID=\"%s\" dialogType=\"%s\" header=\"%s\" body=\"%s\" desc=\"%s\" localizedError=\"%s\" defaultButton=\"%s\" alternateButton=\"%s\"",
+      // Link targets: host+path only, query/fragment stripped (may carry tokens).
+      NSString* (^linkfield)(NSString*) = ^NSString*(NSString* key) {
+        id v = dialog[key];
+        if (![v isKindOfClass:[NSString class]] || [(NSString*)v length] == 0) return @"-";
+        NSURL* u = [NSURL URLWithString:(NSString*)v];
+        if (!u.host) return @"(relative)";
+        return [NSString stringWithFormat:@"%@%@", u.host, u.path ?: @"/"];
+      };
+      logf("AADialog http=%ld errorID=\"%s\" dialogType=\"%s\" header=\"%s\" body=\"%s\" desc=\"%s\" localizedError=\"%s\" defaultButton=\"%s\" alternateButton=\"%s\" protocolVersion=\"%s\" defaultLink=%s alternateLink=%s helpLink=%s",
            httpSt,
            field(@"ErrorID").UTF8String ?: "-",
            field(@"DialogType").UTF8String ?: "-",
@@ -2046,7 +2060,18 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
            field(@"description").UTF8String ?: "-",
            field(@"localizedError").UTF8String ?: "-",
            field(@"DefaultButtonLabel").UTF8String ?: "-",
-           field(@"AlternateButtonLabel").UTF8String ?: "-");
+           field(@"AlternateButtonLabel").UTF8String ?: "-",
+           field(@"protocolVersion").UTF8String ?: "-",
+           linkfield(@"DefaultButtonLink").UTF8String ?: "-",
+           linkfield(@"AlternateButtonLink").UTF8String ?: "-",
+           linkfield(@"HelpLink").UTF8String ?: "-");
+    }
+    // Terms-acceptance flow diagnosis: did genericTermsUI answer, and with what shape?
+    if (path && [path containsString:@"genericTermsUI"]) {
+      logf("AATermsResp http=%ld bytes=%lu ct=%s bkeys=[%s]",
+           httpSt,
+           [data isKindOfClass:[NSData class]] ? (unsigned long)[(NSData*)data length] : 0UL,
+           rct.UTF8String ?: "none", bkeys.UTF8String ?: "none");
     }
   }
   return ret;
