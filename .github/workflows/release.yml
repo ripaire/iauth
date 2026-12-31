@@ -2,6 +2,8 @@ name: Build & Release
 
 on:
   push:
+    branches:
+      - "diag-409-dialog"
     tags:
       - "v*"
   workflow_dispatch:

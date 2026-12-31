@@ -1990,12 +1990,16 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
     NSString* part = [hr valueForHTTPHeaderField:@"x-apple-user-partition"] ?: @"none";
     NSString* rct = [hr valueForHTTPHeaderField:@"Content-Type"] ?: @"none";
     NSString* bkeys = @"none";
+    NSDictionary* dialog = nil;
     if ([data isKindOfClass:[NSData class]] && [(NSData*)data length] > 0 && [(NSData*)data length] < 131072) {
       id pl = [NSPropertyListSerialization propertyListWithData:(NSData*)data options:0 format:NULL error:nil];
       if (![pl isKindOfClass:[NSDictionary class]]) {
         pl = [NSJSONSerialization JSONObjectWithData:(NSData*)data options:0 error:nil];
       }
-      if ([pl isKindOfClass:[NSDictionary class]]) bkeys = join_key_names((NSDictionary*)pl);
+      if ([pl isKindOfClass:[NSDictionary class]]) {
+        bkeys = join_key_names((NSDictionary*)pl);
+        dialog = (NSDictionary*)pl;
+      }
     }
     logf("AAResponse host=%s path=%s http=%ld status=%ld bytes=%lu ct=%s reasonCode=%s part=%s mmeErr=%s rhkeys=[%s] bkeys=[%s]",
          host.UTF8String ?: "?", path.UTF8String ?: "/", httpSt, plistSt,
@@ -2003,6 +2007,47 @@ static id hook_aa_resp_init_media(__attribute__((ns_consumed)) id self, SEL _cmd
          rct.UTF8String ?: "none", reasonCode.UTF8String ?: "none", part.UTF8String ?: "none",
          mmeErr.UTF8String ?: "none", rhkeys.UTF8String ?: "none",
          bkeys.UTF8String ?: "none");
+    // Diagnostic branch only (diag-409-dialog): reveal Apple's dialog reason
+    // for HTTP errors. Allowlisted keys only, NSString/NSNumber only,
+    // truncated, control chars stripped, emails/long digit runs redacted.
+    if (httpSt >= 400 && dialog) {
+      NSString* (^field)(NSString*) = ^NSString*(NSString* key) {
+        id v = dialog[key];
+        NSString* s = nil;
+        if ([v isKindOfClass:[NSString class]]) s = (NSString*)v;
+        else if ([v isKindOfClass:[NSNumber class]]) s = [(NSNumber*)v stringValue];
+        if (!s) return @"-";
+        if (s.length > 300) s = [s substringToIndex:300];
+        NSMutableString* m = [NSMutableString stringWithCapacity:s.length];
+        for (NSUInteger i = 0; i < s.length; i++) {
+          unichar c = [s characterAtIndex:i];
+          [m appendFormat:@"%C", (c < 0x20 || c == 0x7f) ? (unichar)' ' : c];
+        }
+        s = m;
+        NSRegularExpression* emailRe = [NSRegularExpression
+            regularExpressionWithPattern:@"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+"
+                                 options:0 error:nil];
+        s = [emailRe stringByReplacingMatchesInString:s options:0
+                                                range:NSMakeRange(0, s.length)
+                                         withTemplate:@"[email]"];
+        NSRegularExpression* digitRe = [NSRegularExpression
+            regularExpressionWithPattern:@"[0-9]{7,}" options:0 error:nil];
+        s = [digitRe stringByReplacingMatchesInString:s options:0
+                                                range:NSMakeRange(0, s.length)
+                                         withTemplate:@"[digits]"];
+        return s;
+      };
+      logf("AADialog http=%ld errorID=\"%s\" dialogType=\"%s\" header=\"%s\" body=\"%s\" desc=\"%s\" localizedError=\"%s\" defaultButton=\"%s\" alternateButton=\"%s\"",
+           httpSt,
+           field(@"ErrorID").UTF8String ?: "-",
+           field(@"DialogType").UTF8String ?: "-",
+           field(@"Header").UTF8String ?: "-",
+           field(@"Body").UTF8String ?: "-",
+           field(@"description").UTF8String ?: "-",
+           field(@"localizedError").UTF8String ?: "-",
+           field(@"DefaultButtonLabel").UTF8String ?: "-",
+           field(@"AlternateButtonLabel").UTF8String ?: "-");
+    }
   }
   return ret;
 }
